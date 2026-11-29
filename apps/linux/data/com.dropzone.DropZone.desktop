@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DropZone
+Comment=Local peer-to-peer wireless file sharing
+Exec=dropzone-ui
+Icon=com.dropzone.DropZone
+Categories=Network;FileTransfer;GTK;
+Terminal=false
+StartupNotify=true

@@ -1,0 +1,63 @@
+# Operating system & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+vendor/
+
+# Flutter / Dart / Android
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+**/android/.gradle/
+**/android/captures/
+**/android/local.properties
+**/android/*.jks
+**/android/*.keystore
+
+# Windows / .NET / WinUI 3
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+ARM64/
+.vs/
+*.user
+*.suo
+*.msix
+*.appx
+
+# Linux / Meson / CMake / GTK
+_build/
+builddir/
+*.o
+*.a
+
+# Runtime state & secrets
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+.dropzone-part-*
