@@ -9,11 +9,14 @@ import android.os.StatFs
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
+import com.dropzone.dropzone_app.protocol.ByteArrayPool
+import com.dropzone.dropzone_app.protocol.ChunkSlice
 import com.dropzone.dropzone_app.protocol.FileMetadata
 import com.dropzone.dropzone_app.protocol.ManifestValidator
 import com.dropzone.dropzone_app.protocol.TransferRequest
 import com.dropzone.dropzone_app.protocol.WireCodec
 import com.dropzone.dropzone_app.protocol.WireConstants
+import com.dropzone.dropzone_app.protocol.WireFrame
 import com.dropzone.dropzone_app.security.AuthenticatedSession
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,17 +25,85 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
-import java.security.MessageDigest
 import java.util.BitSet
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class ApprovalDecision(
     val accepted: Boolean,
     val errorCode: String = "",
     val message: String = ""
+)
+
+internal class WindowController(
+    initial: Int = INITIAL_WINDOW,
+    nowMs: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val MIN_WINDOW = 4
+        const val MAX_WINDOW = 32
+        const val INITIAL_WINDOW = 8
+        private const val SAMPLE_INTERVAL_MS = 2000L
+    }
+
+    var current: Int = initial.coerceIn(MIN_WINDOW, MAX_WINDOW)
+        private set
+    private var lastSampleMs: Long = nowMs
+    private var lastBytes: Long = 0L
+    private var lastRate: Double = 0.0
+    private var upStreak: Int = 0
+    private var downStreak: Int = 0
+    private var cooldownUntilMs: Long = 0L
+
+    fun observe(nowMs: Long, bytes: Long) {
+        val elapsedMs = nowMs - lastSampleMs
+        if (elapsedMs < SAMPLE_INTERVAL_MS) return
+        val rate = (bytes - lastBytes) / (elapsedMs / 1000.0)
+        if (lastRate > 0.0) {
+            when {
+                rate > lastRate * 1.10 -> {
+                    upStreak++
+                    downStreak = 0
+                }
+                rate < lastRate * 0.85 -> {
+                    downStreak++
+                    upStreak = 0
+                }
+                else -> {
+                    upStreak = 0
+                    downStreak = 0
+                }
+            }
+            if (nowMs > cooldownUntilMs) {
+                if (upStreak >= 2 && current < MAX_WINDOW) {
+                    current++
+                    cooldownUntilMs = nowMs + SAMPLE_INTERVAL_MS
+                    upStreak = 0
+                } else if (downStreak >= 2 && current > MIN_WINDOW) {
+                    current--
+                    cooldownUntilMs = nowMs + SAMPLE_INTERVAL_MS
+                    downStreak = 0
+                }
+            }
+        }
+        lastRate = rate
+        lastBytes = bytes
+        lastSampleMs = nowMs
+    }
+}
+
+private data class ControlSignalMarker(val action: String)
+
+private data class VerifyResult(
+    val seq: Long,
+    val frame: WireFrame?,
+    val slice: ChunkSlice?,
+    val error: Throwable?
 )
 
 class TransferEngine(
@@ -43,9 +114,11 @@ class TransferEngine(
     private val onProgress: (Map<String, Any?>) -> Unit
 ) {
     private val controlSignals = ConcurrentHashMap<String, String>() // "pause" or "cancel"
+    private val activeSendQueues = ConcurrentHashMap<String, LinkedBlockingQueue<Any>>()
 
     fun requestControl(transferId: String, action: String): Boolean {
         controlSignals[transferId] = action
+        activeSendQueues[transferId]?.offer(ControlSignalMarker(action))
         return true
     }
 
@@ -186,13 +259,14 @@ class TransferEngine(
             rec.bytesTransferred = ackedBytes
 
             val msgQueue = LinkedBlockingQueue<Any>()
+            activeSendQueues[rec.transferId] = msgQueue
             val readerAlive = AtomicBoolean(true)
             val readerThread = Thread {
                 try {
                     while (readerAlive.get() && !Thread.currentThread().isInterrupted) {
                         val fr = WireCodec.readFrame(dis)
                         if (fr.type == WireConstants.FRAME_CONTROL) {
-                            msgQueue.offer(WireCodec.parseEnvelope(fr.payload))
+                            msgQueue.offer(WireCodec.parseEnvelope(fr.payload, fr.payloadLength))
                         }
                     }
                 } catch (_: InterruptedException) {
@@ -210,6 +284,7 @@ class TransferEngine(
             val startMs = System.currentTimeMillis()
             var lastProgressMs = 0L
             var completedRemote = false
+            val wc = WindowController()
 
             fun handleCtrlEnv(env: com.dropzone.dropzone_app.protocol.ControlEnvelope): String? {
                 when (env.type) {
@@ -249,124 +324,129 @@ class TransferEngine(
             fun drain(wait: Boolean): String? {
                 if (wait) {
                     val item = msgQueue.take()
+                    if (item is ControlSignalMarker) return item.action
                     if (item is Throwable) throw item
                     return handleCtrlEnv(item as com.dropzone.dropzone_app.protocol.ControlEnvelope)
                 }
                 while (true) {
                     val item = msgQueue.poll() ?: return null
+                    if (item is ControlSignalMarker) return item.action
                     if (item is Throwable) throw item
                     val sig = handleCtrlEnv(item as com.dropzone.dropzone_app.protocol.ControlEnvelope)
                     if (sig != null) return sig
                 }
             }
 
-            val chunkBuf = ByteArray(rec.manifest.chunkSize)
+            val dataOff = WireConstants.FRAME_HEADER_SIZE + WireConstants.CHUNK_HEADER_SIZE
+            val frameBuf = ByteArray(dataOff + rec.manifest.chunkSize)
             var abortedAction: String? = null
 
-            fileLoop@ for ((fileIdx, fm) in rec.manifest.files.withIndex()) {
-                if (fm.size == 0L) continue
-                val uri = Uri.parse(rec.sourceUris[fm.fileId]!!)
-                val bm = bitmaps[fm.fileId]!!
-                val input = context.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("ERR_FILE_ACCESS: cannot open ${fm.relPath}")
+            try {
+                fileLoop@ for ((fileIdx, fm) in rec.manifest.files.withIndex()) {
+                    if (fm.size == 0L) continue
+                    val uri = Uri.parse(rec.sourceUris[fm.fileId]!!)
+                    val bm = bitmaps[fm.fileId]!!
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("ERR_FILE_ACCESS: cannot open ${fm.relPath}")
 
-                input.use { stream ->
-                    var currentOffset = 0L
-                    for (chunkIdx in 0 until fm.chunkCount) {
-                        val sigLocal = controlSignals[rec.transferId]
-                        if (sigLocal != null) {
-                            abortedAction = sigLocal
-                            break@fileLoop
-                        }
-                        val sigRemote = drain(false)
-                        if (sigRemote != null) {
-                            abortedAction = sigRemote
-                            break@fileLoop
-                        }
-
-                        val chunkOffset = chunkIdx.toLong() * rec.manifest.chunkSize
-                        val chunkLen = expectedChunkLen(fm, rec.manifest.chunkSize, chunkIdx)
-
-                        if (bm.get(chunkIdx)) {
-                            continue
-                        }
-                        if (chunkOffset > currentOffset) {
-                            skipFully(stream, chunkOffset - currentOffset)
-                            currentOffset = chunkOffset
-                        }
-                        readFully(stream, chunkBuf, chunkLen)
-                        currentOffset += chunkLen
-
-                        while (inFlight >= 8) {
-                            val sigL = controlSignals[rec.transferId]
-                            if (sigL != null) {
-                                abortedAction = sigL
+                    input.use { stream ->
+                        var currentOffset = 0L
+                        for (chunkIdx in 0 until fm.chunkCount) {
+                            val sigLocal = controlSignals[rec.transferId]
+                            if (sigLocal != null) {
+                                abortedAction = sigLocal
                                 break@fileLoop
                             }
-                            val sigR = drain(true)
-                            if (sigR != null) {
-                                abortedAction = sigR
+                            val sigRemote = drain(false)
+                            if (sigRemote != null) {
+                                abortedAction = sigRemote
                                 break@fileLoop
                             }
-                        }
 
-                        WireCodec.writeChunkFrame(out, tidBytes, fm.fileId, chunkIdx, chunkBuf, chunkLen)
-                        inFlight++
-                        sentBytes += chunkLen
+                            val chunkOffset = chunkIdx.toLong() * rec.manifest.chunkSize
+                            val chunkLen = expectedChunkLen(fm, rec.manifest.chunkSize, chunkIdx)
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastProgressMs >= 100) {
-                            lastProgressMs = now
-                            rec.bytesTransferred = sentBytes
-                            emitProgress(rec.transferId, sentBytes, rec.manifest.totalBytes, initialBytes, startMs, fm.relPath, fileIdx, rec.manifest.files.size)
+                            if (bm.get(chunkIdx)) {
+                                continue
+                            }
+                            if (chunkOffset > currentOffset) {
+                                skipFully(stream, chunkOffset - currentOffset)
+                                currentOffset = chunkOffset
+                            }
+                            readFullyAt(stream, frameBuf, dataOff, chunkLen)
+                            currentOffset += chunkLen
+
+                            while (inFlight >= wc.current) {
+                                val sigL = controlSignals[rec.transferId]
+                                if (sigL != null) {
+                                    abortedAction = sigL
+                                    break@fileLoop
+                                }
+                                val sigR = drain(true)
+                                if (sigR != null) {
+                                    abortedAction = sigR
+                                    break@fileLoop
+                                }
+                            }
+
+                            WireCodec.writeChunkFrameInto(out, frameBuf, tidBytes, fm.fileId, chunkIdx, chunkLen)
+                            inFlight++
+                            sentBytes += chunkLen
+
+                            val now = System.currentTimeMillis()
+                            wc.observe(now, sentBytes)
+                            if (now - lastProgressMs >= 100) {
+                                lastProgressMs = now
+                                rec.bytesTransferred = sentBytes
+                                emitProgress(rec.transferId, sentBytes, rec.manifest.totalBytes, initialBytes, startMs, fm.relPath, fileIdx, rec.manifest.files.size)
+                            }
                         }
                     }
                 }
-            }
 
-            if (abortedAction != null) {
-                runCatching {
-                    WireCodec.writeControl(out, "TRANSFER_CONTROL", JSONObject().apply {
-                        put("transfer_id", rec.transferId)
-                        put("action", abortedAction)
-                    })
-                }
-                rec.bytesTransferred = sentBytes
-                rec.state = if (abortedAction == "cancel") "cancelled" else "paused"
-                emitState(rec)
-                readerAlive.set(false)
-                return
-            }
-
-            while (!completedRemote) {
-                val sigL = controlSignals[rec.transferId]
-                if (sigL != null) {
+                if (abortedAction != null) {
                     runCatching {
                         WireCodec.writeControl(out, "TRANSFER_CONTROL", JSONObject().apply {
                             put("transfer_id", rec.transferId)
-                            put("action", sigL)
+                            put("action", abortedAction)
                         })
                     }
-                    rec.state = if (sigL == "cancel") "cancelled" else "paused"
+                    rec.bytesTransferred = sentBytes
+                    rec.state = if (abortedAction == "cancel") "cancelled" else "paused"
                     emitState(rec)
-                    readerAlive.set(false)
                     return
                 }
-                val sigR = drain(true)
-                if (sigR != null) {
-                    rec.state = if (sigR == "cancel") "cancelled" else "paused"
-                    emitState(rec)
-                    readerAlive.set(false)
-                    return
-                }
-            }
 
-            readerAlive.set(false)
-            readerThread.interrupt()
-            rec.bytesTransferred = rec.manifest.totalBytes
-            rec.state = "completed"
-            emitState(rec)
-            emitProgress(rec.transferId, rec.manifest.totalBytes, rec.manifest.totalBytes, initialBytes, startMs, "", rec.manifest.files.size, rec.manifest.files.size)
+                while (!completedRemote) {
+                    val sigL = controlSignals[rec.transferId]
+                    if (sigL != null) {
+                        runCatching {
+                            WireCodec.writeControl(out, "TRANSFER_CONTROL", JSONObject().apply {
+                                put("transfer_id", rec.transferId)
+                                put("action", sigL)
+                            })
+                        }
+                        rec.state = if (sigL == "cancel") "cancelled" else "paused"
+                        emitState(rec)
+                        return
+                    }
+                    val sigR = drain(true)
+                    if (sigR != null) {
+                        rec.state = if (sigR == "cancel") "cancelled" else "paused"
+                        emitState(rec)
+                        return
+                    }
+                }
+
+                rec.bytesTransferred = rec.manifest.totalBytes
+                rec.state = "completed"
+                emitState(rec)
+                emitProgress(rec.transferId, rec.manifest.totalBytes, rec.manifest.totalBytes, initialBytes, startMs, "", rec.manifest.files.size, rec.manifest.files.size)
+            } finally {
+                activeSendQueues.remove(rec.transferId)
+                readerAlive.set(false)
+                readerThread.interrupt()
+            }
         } catch (t: Throwable) {
             fail(rec, "ERR_DEVICE_UNAVAILABLE", t.message ?: "Connection interrupted")
         }
@@ -442,13 +522,15 @@ class TransferEngine(
         for (fm in req.files) {
             filesById[fm.fileId] = fm
             val bm = BitSet(fm.chunkCount)
-            val tp = rec.tempPaths[fm.fileId]
-            if (tp != null && File(tp).exists()) {
-                rec.verifiedRanges[fm.fileId]?.forEach { (s, e) ->
-                    for (idx in s..e) bm.set(idx)
-                }
-            } else if (rec.savedFiles.containsKey(fm.fileId)) {
+            if (rec.savedFiles.containsKey(fm.fileId)) {
                 bm.set(0, fm.chunkCount)
+            } else {
+                val tp = rec.tempPaths[fm.fileId]
+                if (tp != null && File(tp).exists()) {
+                    rec.verifiedRanges[fm.fileId]?.forEach { (s, e) ->
+                        for (idx in s..e) bm.set(idx)
+                    }
+                }
             }
             bitmaps[fm.fileId] = bm
             for (c in 0 until fm.chunkCount) {
@@ -498,7 +580,11 @@ class TransferEngine(
                 if (fm.size > 0 && !rec.savedFiles.containsKey(fm.fileId)) {
                     val tp = rec.tempPaths[fm.fileId] ?: File(stagingDir, ".dropzone-part-${req.transferId}-${fm.fileId}").absolutePath
                     rec.tempPaths[fm.fileId] = tp
-                    openRAFs[fm.fileId] = RandomAccessFile(File(tp), "rw")
+                    val raf = RandomAccessFile(File(tp), "rw")
+                    if (raf.length() != fm.size) {
+                        raf.setLength(fm.size)
+                    }
+                    openRAFs[fm.fileId] = raf
                 }
             }
 
@@ -512,23 +598,29 @@ class TransferEngine(
                 put("resume_state", resumeArr)
             })
 
+            var receivedBytes = verifiedBytes
+            val dirtyFiles = HashSet<Int>()
+
             fun finalizeFile(fm: FileMetadata) {
                 if (rec.savedFiles.containsKey(fm.fileId)) return
+                val saved: String
                 if (fm.size == 0L) {
-                    val emptySha = MessageDigest.getInstance("SHA-256").digest().joinToString("") { "%02x".format(it) }
+                    val emptySha = WireCodec.sha256ThreadLocal().digest().joinToString("") { "%02x".format(it) }
                     require(emptySha.equals(fm.sha256, ignoreCase = true)) { "ERR_HASH_MISMATCH" }
-                    val saved = publishBytes(null, fm, downloadTreeUri)
-                    rec.savedFiles[fm.fileId] = saved
+                    saved = publishBytes(null, fm, downloadTreeUri)
                 } else {
                     openRAFs.remove(fm.fileId)?.let { runCatching { it.fd.sync(); it.close() } }
                     val tpFile = File(rec.tempPaths[fm.fileId]!!)
                     val actualSha = hashFile(tpFile)
                     require(actualSha.equals(fm.sha256, ignoreCase = true)) { "ERR_HASH_MISMATCH: full file mismatch for ${fm.relPath}" }
-                    val saved = publishBytes(tpFile, fm, downloadTreeUri)
+                    saved = publishBytes(tpFile, fm, downloadTreeUri)
                     tpFile.delete()
                     rec.tempPaths.remove(fm.fileId)
-                    rec.savedFiles[fm.fileId] = saved
                 }
+                rec.savedFiles[fm.fileId] = saved
+                rec.verifiedRanges.remove(fm.fileId)
+                dirtyFiles.remove(fm.fileId)
+                store.recordFileSaved(req.transferId, fm.fileId, saved, receivedBytes)
                 WireCodec.writeControl(out, "FILE_COMPLETE", JSONObject().apply {
                     put("transfer_id", req.transferId)
                     put("file_id", fm.fileId)
@@ -542,7 +634,6 @@ class TransferEngine(
             var pendingAckCount = 0
             var lastAckMs = System.currentTimeMillis()
             var chunksSinceSave = 0
-            var receivedBytes = verifiedBytes
             val initialBytes = verifiedBytes
             val startMs = System.currentTimeMillis()
             var lastProgressMs = 0L
@@ -568,116 +659,221 @@ class TransferEngine(
                 lastAckMs = now
             }
 
-            fun persistRanges() {
+            fun syncBitmapsToRecord() {
                 for ((fid, bm) in bitmaps) {
-                    rec.verifiedRanges[fid] = bitsetToRanges(bm, filesById[fid]?.chunkCount ?: 0)
+                    if (rec.savedFiles.containsKey(fid)) {
+                        rec.verifiedRanges.remove(fid)
+                        continue
+                    }
+                    if (bm.cardinality() > 0) {
+                        rec.verifiedRanges[fid] = bitsetToRanges(bm, filesById[fid]?.chunkCount ?: 0)
+                    }
                 }
                 rec.bytesTransferred = receivedBytes
-                store.upsert(rec)
             }
 
-            while (rec.savedFiles.size < req.files.size) {
-                val localSig = controlSignals[req.transferId]
-                if (localSig != null) {
-                    runCatching {
-                        WireCodec.writeControl(out, "TRANSFER_CONTROL", JSONObject().apply {
-                            put("transfer_id", req.transferId)
-                            put("action", localSig)
-                        })
-                    }
-                    if (localSig == "cancel") {
-                        deleteAllTemps()
-                        rec.state = "cancelled"
-                    } else {
-                        closeAllRAFs()
-                        persistRanges()
-                        rec.state = "paused"
-                    }
-                    emitState(rec)
-                    return
+            fun flushChunkCheckpoint() {
+                if (dirtyFiles.isEmpty()) return
+                val dirtyRanges = HashMap<Int, List<Pair<Int, Int>>>(dirtyFiles.size)
+                for (fid in dirtyFiles) {
+                    if (rec.savedFiles.containsKey(fid)) continue
+                    val bm = bitmaps[fid] ?: continue
+                    val ranges = bitsetToRanges(bm, filesById[fid]?.chunkCount ?: 0)
+                    rec.verifiedRanges[fid] = ranges
+                    dirtyRanges[fid] = ranges
                 }
+                store.recordChunksVerified(req.transferId, dirtyRanges, receivedBytes)
+                dirtyFiles.clear()
+            }
 
-                val frame = WireCodec.readFrame(dis)
-                when (frame.type) {
-                    WireConstants.FRAME_KEEPALIVE -> continue
-                    WireConstants.FRAME_CONTROL -> {
-                        val env = WireCodec.parseEnvelope(frame.payload)
-                        if (env.type == "TRANSFER_CONTROL") {
-                            val act = env.body.optString("action")
-                            if (act == "cancel") {
-                                deleteAllTemps()
-                                rec.state = "cancelled"
-                                emitState(rec)
-                                return
+            val pool = ByteArrayPool(24)
+            val inFlightFrames = Semaphore(20)
+            val hashWorkers = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val verifyPool = Executors.newFixedThreadPool(hashWorkers)
+            val resultsQueue = LinkedBlockingQueue<VerifyResult>()
+            val readerAlive = AtomicBoolean(true)
+
+            val readerThread = Thread {
+                var readSeq = 0L
+                try {
+                    while (readerAlive.get() && !Thread.currentThread().isInterrupted) {
+                        inFlightFrames.acquire()
+                        val frame = try {
+                            WireCodec.readFramePooled(dis, pool)
+                        } catch (t: Throwable) {
+                            inFlightFrames.release()
+                            throw t
+                        }
+                        val seq = readSeq++
+                        if (frame.type == WireConstants.FRAME_CHUNK_DATA) {
+                            verifyPool.execute {
+                                try {
+                                    val slice = WireCodec.decodeChunkInPlace(frame.payload, frame.payloadLength, tidBytes)
+                                    resultsQueue.offer(VerifyResult(seq, frame, slice, null))
+                                } catch (t: Throwable) {
+                                    resultsQueue.offer(VerifyResult(seq, frame, null, t))
+                                }
                             }
-                            if (act == "pause") {
-                                closeAllRAFs()
-                                persistRanges()
-                                rec.state = "paused"
-                                emitState(rec)
-                                return
-                            }
-                        } else if (env.type == "ERROR") {
+                        } else {
+                            resultsQueue.offer(VerifyResult(seq, frame, null, null))
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    // Normal shutdown on pause/cancel/completion.
+                } catch (t: Throwable) {
+                    if (readerAlive.get()) {
+                        resultsQueue.offer(VerifyResult(readSeq, null, null, t))
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            fun releaseFrame(frame: WireFrame?) {
+                if (frame != null) {
+                    pool.release(frame.payload)
+                    inFlightFrames.release()
+                }
+            }
+
+            val pendingResults = HashMap<Long, VerifyResult>()
+            var consumeSeq = 0L
+
+            try {
+                while (rec.savedFiles.size < req.files.size) {
+                    val localSig = controlSignals[req.transferId]
+                    if (localSig != null) {
+                        runCatching {
+                            WireCodec.writeControl(out, "TRANSFER_CONTROL", JSONObject().apply {
+                                put("transfer_id", req.transferId)
+                                put("action", localSig)
+                            })
+                        }
+                        if (localSig == "cancel") {
+                            deleteAllTemps()
+                            rec.state = "cancelled"
+                        } else {
                             closeAllRAFs()
-                            persistRanges()
-                            fail(rec, env.body.optString("code", "ERR_DEVICE_UNAVAILABLE"), env.body.optString("message", "Sender error"))
-                            return
+                            syncBitmapsToRecord()
+                            rec.state = "paused"
                         }
+                        emitState(rec)
+                        return
                     }
-                    WireConstants.FRAME_CHUNK_DATA -> {
-                        val cp = WireCodec.decodeChunkPayload(frame.payload)
-                        if (!cp.transferIdBytes.contentEquals(tidBytes)) continue
-                        val fm = filesById[cp.fileId] ?: throw IllegalStateException("ERR_MALFORMED_FRAME: unknown file_id")
-                        require(cp.chunkIndex in 0 until fm.chunkCount) { "ERR_MALFORMED_FRAME: chunk index out of range" }
-                        val expLen = expectedChunkLen(fm, req.chunkSize, cp.chunkIndex)
-                        require(cp.data.size == expLen) { "ERR_MALFORMED_FRAME: chunk len mismatch" }
 
-                        val bm = bitmaps[fm.fileId]!!
-                        if (!bm.get(cp.chunkIndex)) {
-                            val raf = openRAFs[fm.fileId] ?: continue
-                            raf.seek(cp.chunkIndex.toLong() * req.chunkSize)
-                            raf.write(cp.data)
-                            bm.set(cp.chunkIndex)
-                            receivedBytes += cp.data.size
+                    val msg = pendingResults.remove(consumeSeq)?.also { consumeSeq++ } ?: run {
+                        val polled = resultsQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                        if (polled.seq != consumeSeq) {
+                            pendingResults[polled.seq] = polled
+                            continue
                         }
+                        consumeSeq++
+                        polled
+                    }
 
-                        pendingAckIndices.getOrPut(fm.fileId) { mutableListOf() }.add(cp.chunkIndex)
-                        pendingAckCount++
-                        chunksSinceSave++
+                    if (msg.error != null) {
+                        releaseFrame(msg.frame)
+                        throw msg.error
+                    }
 
-                        val completeNow = bm.cardinality() >= fm.chunkCount
-                        flushAcks(completeNow)
-                        if (chunksSinceSave >= 16) {
-                            persistRanges()
-                            chunksSinceSave = 0
+                    val frame = msg.frame!!
+                    try {
+                        when (frame.type) {
+                            WireConstants.FRAME_KEEPALIVE -> Unit
+                            WireConstants.FRAME_CONTROL -> {
+                                val env = WireCodec.parseEnvelope(frame.payload, frame.payloadLength)
+                                if (env.type == "TRANSFER_CONTROL") {
+                                    val act = env.body.optString("action")
+                                    if (act == "cancel") {
+                                        deleteAllTemps()
+                                        rec.state = "cancelled"
+                                        emitState(rec)
+                                        return
+                                    }
+                                    if (act == "pause") {
+                                        closeAllRAFs()
+                                        syncBitmapsToRecord()
+                                        rec.state = "paused"
+                                        emitState(rec)
+                                        return
+                                    }
+                                } else if (env.type == "ERROR") {
+                                    closeAllRAFs()
+                                    syncBitmapsToRecord()
+                                    fail(rec, env.body.optString("code", "ERR_DEVICE_UNAVAILABLE"), env.body.optString("message", "Sender error"))
+                                    return
+                                }
+                            }
+                            WireConstants.FRAME_CHUNK_DATA -> {
+                                val slice = msg.slice!!
+                                if (!slice.transferIdMatches) continue
+                                val fm = filesById[slice.fileId] ?: throw IllegalStateException("ERR_MALFORMED_FRAME: unknown file_id")
+                                require(slice.chunkIndex in 0 until fm.chunkCount) { "ERR_MALFORMED_FRAME: chunk index out of range" }
+                                val expLen = expectedChunkLen(fm, req.chunkSize, slice.chunkIndex)
+                                require(slice.dataLen == expLen) { "ERR_MALFORMED_FRAME: chunk len mismatch" }
+
+                                val bm = bitmaps[fm.fileId]!!
+                                if (!bm.get(slice.chunkIndex)) {
+                                    val raf = openRAFs[fm.fileId] ?: continue
+                                    raf.seek(slice.chunkIndex.toLong() * req.chunkSize)
+                                    raf.write(frame.payload, slice.dataOffset, slice.dataLen)
+                                    bm.set(slice.chunkIndex)
+                                    receivedBytes += slice.dataLen
+                                    dirtyFiles.add(fm.fileId)
+                                }
+
+                                pendingAckIndices.getOrPut(fm.fileId) { mutableListOf() }.add(slice.chunkIndex)
+                                pendingAckCount++
+                                chunksSinceSave++
+
+                                val completeNow = bm.cardinality() >= fm.chunkCount
+                                flushAcks(completeNow)
+                                if (chunksSinceSave >= 16) {
+                                    flushChunkCheckpoint()
+                                    chunksSinceSave = 0
+                                }
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastProgressMs >= 100) {
+                                    lastProgressMs = now
+                                    emitProgress(req.transferId, receivedBytes, req.totalBytes, initialBytes, startMs, fm.relPath, rec.savedFiles.size, req.files.size)
+                                }
+
+                                if (completeNow) {
+                                    finalizeFile(fm)
+                                }
+                            }
                         }
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastProgressMs >= 100) {
-                            lastProgressMs = now
-                            emitProgress(req.transferId, receivedBytes, req.totalBytes, initialBytes, startMs, fm.relPath, rec.savedFiles.size, req.files.size)
-                        }
-
-                        if (completeNow) {
-                            finalizeFile(fm)
-                            persistRanges()
-                        }
+                    } finally {
+                        releaseFrame(frame)
                     }
                 }
-            }
 
-            flushAcks(true)
-            WireCodec.writeControl(out, "TRANSFER_COMPLETE", JSONObject().apply {
-                put("transfer_id", req.transferId)
-                put("success", true)
-            })
-            rec.bytesTransferred = req.totalBytes
-            rec.state = "completed"
-            emitState(rec)
-            emitProgress(req.transferId, req.totalBytes, req.totalBytes, initialBytes, startMs, "", req.files.size, req.files.size)
+                flushAcks(true)
+                WireCodec.writeControl(out, "TRANSFER_COMPLETE", JSONObject().apply {
+                    put("transfer_id", req.transferId)
+                    put("success", true)
+                })
+                rec.bytesTransferred = req.totalBytes
+                rec.state = "completed"
+                emitState(rec)
+                emitProgress(req.transferId, req.totalBytes, req.totalBytes, initialBytes, startMs, "", req.files.size, req.files.size)
+            } finally {
+                readerAlive.set(false)
+                readerThread.interrupt()
+                verifyPool.shutdownNow()
+                pendingResults.values.forEach { releaseFrame(it.frame) }
+                pendingResults.clear()
+                while (true) {
+                    val rem = resultsQueue.poll() ?: break
+                    releaseFrame(rem.frame)
+                }
+            }
         } catch (t: Throwable) {
             closeAllRAFs()
-            store.upsert(rec)
+            for ((fid, bm) in bitmaps) {
+                if (!rec.savedFiles.containsKey(fid) && bm.cardinality() > 0) {
+                    rec.verifiedRanges[fid] = bitsetToRanges(bm, filesById[fid]?.chunkCount ?: 0)
+                }
+            }
             fail(rec, "ERR_DEVICE_UNAVAILABLE", t.message ?: "Transfer interrupted")
         }
     }
@@ -702,7 +898,7 @@ class TransferEngine(
                     ?: throw IllegalStateException("ERR_FILE_ACCESS: cannot create SAF file $finalName")
                 if (srcTempFile != null) {
                     context.contentResolver.openOutputStream(target.uri)?.use { out ->
-                        FileInputStream(srcTempFile).use { inp -> inp.copyTo(out, 256 * 1024) }
+                        FileInputStream(srcTempFile).use { inp -> inp.copyTo(out, 1024 * 1024) }
                     } ?: throw IllegalStateException("ERR_FILE_ACCESS: cannot write SAF output")
                 }
                 return target.uri.toString()
@@ -722,7 +918,7 @@ class TransferEngine(
                 ?: throw IllegalStateException("ERR_FILE_ACCESS: MediaStore insert failed")
             if (srcTempFile != null) {
                 resolver.openOutputStream(itemUri)?.use { out ->
-                    FileInputStream(srcTempFile).use { inp -> inp.copyTo(out, 256 * 1024) }
+                    FileInputStream(srcTempFile).use { inp -> inp.copyTo(out, 1024 * 1024) }
                 }
             }
             values.clear()
@@ -747,7 +943,7 @@ class TransferEngine(
         }
         if (srcTempFile != null) {
             FileInputStream(srcTempFile).use { inp ->
-                FileOutputStream(outFile).use { out -> inp.copyTo(out, 256 * 1024) }
+                FileOutputStream(outFile).use { out -> inp.copyTo(out, 1024 * 1024) }
             }
         } else {
             outFile.createNewFile()
@@ -768,7 +964,7 @@ class TransferEngine(
     }
 
     private fun hashStream(uri: Uri, buf: ByteArray): Pair<Long, String> {
-        val md = MessageDigest.getInstance("SHA-256")
+        val md = WireCodec.sha256ThreadLocal()
         var total = 0L
         context.contentResolver.openInputStream(uri)?.use { inp ->
             while (true) {
@@ -782,8 +978,8 @@ class TransferEngine(
     }
 
     private fun hashFile(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(256 * 1024)
+        val md = WireCodec.sha256ThreadLocal()
+        val buf = ByteArray(1024 * 1024)
         FileInputStream(file).use { inp ->
             while (true) {
                 val n = inp.read(buf)
@@ -899,10 +1095,10 @@ class TransferEngine(
         }
     }
 
-    private fun readFully(stream: java.io.InputStream, buf: ByteArray, len: Int) {
+    private fun readFullyAt(stream: java.io.InputStream, buf: ByteArray, dstOffset: Int, len: Int) {
         var off = 0
         while (off < len) {
-            val n = stream.read(buf, off, len - off)
+            val n = stream.read(buf, dstOffset + off, len - off)
             if (n <= 0) throw IllegalStateException("Unexpected EOF while reading chunk")
             off += n
         }

@@ -4,14 +4,24 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 )
 
 func unmarshalJSON(raw json.RawMessage, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-func newMsgID() string {
-	var b [16]byte
+// msgIDPrefix is generated once per process. A monotonic counter is enough for
+// per-session uniqueness and avoids a getrandom syscall for every ACK and
+// FILE_COMPLETE control frame.
+var msgIDPrefix = func() string {
+	var b [8]byte
 	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return fmt.Sprintf("%x", b[:])
+}()
+
+var msgIDCounter atomic.Uint64
+
+func newMsgID() string {
+	return fmt.Sprintf("%s-%x", msgIDPrefix, msgIDCounter.Add(1))
 }

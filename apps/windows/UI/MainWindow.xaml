@@ -9,19 +9,33 @@
         <MicaBackdrop />
     </Window.SystemBackdrop>
 
-    <Grid>
+    <Grid x:Name="RootGrid">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="F11" Invoked="FullscreenAccelerator_Invoked" />
+        </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
             <RowDefinition Height="38" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
         <!-- Custom Title Bar -->
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0">
-            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,8,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <FontIcon Glyph="&#xE701;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                 <TextBlock Text="DropZone" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
                 <TextBlock x:Name="TitleIdentityText" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </StackPanel>
+            <Button x:Name="FullscreenButton"
+                    Grid.Column="1"
+                    Padding="8,4"
+                    ToolTipService.ToolTip="Toggle fullscreen (F11)"
+                    Click="FullscreenButton_Click">
+                <FontIcon x:Name="FullscreenIcon" Glyph="&#xE740;" FontSize="14" />
+            </Button>
         </Grid>
 
         <NavigationView
@@ -62,15 +76,17 @@
             </NavigationView.MenuItems>
 
             <NavigationView.PaneFooter>
-                <StackPanel Padding="10,8,10,12" Spacing="8">
-                    <TextBlock x:Name="DaemonStatusText" Text="Connecting..." Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                    <Button Content="Quit" ToolTipService.ToolTip="Stop DropZone Background Service" Click="QuitService_Click" HorizontalAlignment="Stretch" />
-                </StackPanel>
+                <Button Content="Quit"
+                        ToolTipService.ToolTip="Stop DropZone Background Service"
+                        Click="QuitService_Click"
+                        HorizontalAlignment="Stretch"
+                        Margin="0,0,0,4" />
             </NavigationView.PaneFooter>
 
             <Grid Padding="20,8,20,20">
                 <!-- NEARBY VIEW: Spatial Radar + Quick Dock -->
-                <Grid x:Name="PageNearby" Visibility="Visible" RowSpacing="12">
+                <Grid x:Name="PageNearby" Visibility="Visible" RowSpacing="12"
+                      MaxWidth="1240" HorizontalAlignment="Center">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
@@ -164,7 +180,7 @@
 
                 <!-- TRANSFERS VIEW -->
                 <ScrollViewer x:Name="PageTransfers" Visibility="Collapsed">
-                    <StackPanel Spacing="12" MaxWidth="960">
+                    <StackPanel Spacing="12" MaxWidth="960" HorizontalAlignment="Center">
                         <TextBlock Text="Active Transfers" Style="{StaticResource TitleTextBlockStyle}" />
                         <TextBlock x:Name="NoTransfersText" Text="No active transfers right now." Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <StackPanel x:Name="TransfersPanel" Spacing="10" />
@@ -173,7 +189,7 @@
 
                 <!-- HISTORY VIEW -->
                 <ScrollViewer x:Name="PageHistory" Visibility="Collapsed">
-                    <StackPanel Spacing="12" MaxWidth="960">
+                    <StackPanel Spacing="12" MaxWidth="960" HorizontalAlignment="Center">
                         <Grid>
                             <TextBlock Text="Transfer History" Style="{StaticResource TitleTextBlockStyle}" />
                             <Button HorizontalAlignment="Right" Content="Open Downloads Folder" Click="OpenDownloads_Click" />
@@ -185,7 +201,7 @@
 
                 <!-- TRUSTED DEVICES VIEW -->
                 <ScrollViewer x:Name="PageTrusted" Visibility="Collapsed">
-                    <StackPanel Spacing="12" MaxWidth="920">
+                    <StackPanel Spacing="12" MaxWidth="920" HorizontalAlignment="Center">
                         <TextBlock Text="Trusted Devices" Style="{StaticResource TitleTextBlockStyle}" />
                         <TextBlock Text="Unknown devices always require explicit approval. Trusted peers can optionally enable automatic acceptance." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                         <TextBlock x:Name="NoTrustedText" Text="No trusted devices saved yet." Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -195,7 +211,7 @@
 
                 <!-- SETTINGS VIEW -->
                 <ScrollViewer x:Name="PageSettings" Visibility="Collapsed">
-                    <StackPanel Spacing="16" MaxWidth="680">
+                    <StackPanel Spacing="16" MaxWidth="680" HorizontalAlignment="Center">
                         <TextBlock Text="Settings" Style="{StaticResource TitleTextBlockStyle}" />
 
                         <StackPanel Spacing="6">

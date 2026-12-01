@@ -12,6 +12,7 @@ import (
 	"dropzone/core/identity"
 	"dropzone/core/protocol"
 	"dropzone/core/security"
+	"dropzone/core/transport"
 )
 
 const (
@@ -77,6 +78,9 @@ func happyEyeballsDial(ctx context.Context, endpoints []discovery.Endpoint) (net
 			defer wg.Done()
 			addr := net.JoinHostPort(target.IP, fmt.Sprintf("%d", target.Port))
 			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			if err == nil {
+				transport.TuneTCPConn(conn)
+			}
 			select {
 			case resCh <- dialRes{conn: conn, err: err}:
 			default:

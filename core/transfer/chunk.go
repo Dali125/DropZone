@@ -126,6 +126,21 @@ func (cb *ChunkBitmap) Complete() bool {
 	return cb.count == cb.total
 }
 
+// MarkAll marks every chunk [0, total) as verified in O(total/64) time.
+func (cb *ChunkBitmap) MarkAll() {
+	if cb.total == 0 {
+		return
+	}
+	fullWords := cb.total / 64
+	for i := uint32(0); i < fullWords; i++ {
+		cb.bits[i] = ^uint64(0)
+	}
+	if rem := cb.total % 64; rem > 0 {
+		cb.bits[fullWords] = (uint64(1) << rem) - 1
+	}
+	cb.count = cb.total
+}
+
 func (cb *ChunkBitmap) ApplyRanges(ranges [][2]uint32) {
 	for _, r := range ranges {
 		start, end := r[0], r[1]

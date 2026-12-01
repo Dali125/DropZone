@@ -157,7 +157,8 @@ class DropZoneEngine private constructor(
         val deviceId = peer?.get("device_id")?.toString() ?: "preview-peer"
         val peerName = peer?.get("name")?.toString() ?: "Pixel 9 Pro"
         val peerOs = peer?.get("os")?.toString() ?: "android"
-        emitNameDrop(deviceId, peerName, peerOs, -42, cfg.deviceName, showSystemOverlay = outsideOverlay)
+        // Preview uses the same touch-level signal as the real proximity detector.
+        emitNameDrop(deviceId, peerName, peerOs, -36, cfg.deviceName, showSystemOverlay = outsideOverlay)
         return true
     }
 
@@ -213,7 +214,7 @@ class DropZoneEngine private constructor(
             DropZoneForegroundService.startOrUpdate(
                 context = context,
                 title = "DropZone Always Ready",
-                text = "Visible as ${cfg.deviceName} • Port $listenPort • Bring phones close to share",
+                text = "Visible as ${cfg.deviceName} • Port $listenPort • Touch phones to share",
                 progressPct = -1,
                 activeTransfer = false
             )

@@ -7,6 +7,25 @@ import (
 	"testing"
 )
 
+func TestFrameRoundTripWithPayloadPool(t *testing.T) {
+	var buf bytes.Buffer
+	want := bytes.Repeat([]byte{0x5A, 0xA5}, 700000)
+	if err := WriteFrame(&buf, Frame{Type: FrameChunkData, StreamID: 1, Payload: want}); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	for i := 0; i < 3; i++ {
+		got, err := ReadFrame(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got.Payload, want) {
+			t.Fatalf("payload mismatch on pooled read %d", i)
+		}
+		ReleaseFramePayload(got)
+	}
+}
+
 func TestFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 	in := Frame{

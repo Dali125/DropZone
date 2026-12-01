@@ -31,6 +31,7 @@ func (t *TCPTransport) Name() string {
 func (t *TCPTransport) Listen(ctx context.Context, addr string) (net.Listener, error) {
 	lc := net.ListenConfig{
 		KeepAlive: t.KeepAlivePeriod,
+		Control:   ListenControl,
 	}
 	return lc.Listen(ctx, "tcp", addr)
 }
@@ -44,8 +45,6 @@ func (t *TCPTransport) Dial(ctx context.Context, addr string, timeout time.Durat
 	if err != nil {
 		return nil, err
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
+	TuneTCPConn(conn)
 	return conn, nil
 }

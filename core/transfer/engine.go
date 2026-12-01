@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,12 +17,97 @@ import (
 	"dropzone/core/security"
 )
 
-const (
+// Transfer tuning knobs. These are variables (with the original defaults) so
+// they can be tuned by benchmarks and by the adaptive scheduler without
+// changing protocol behaviour. Values are safe for concurrent reads; the
+// adaptive scheduler only writes them between transfers.
+var (
 	SlidingWindowSize = 8
 	AckBatchCount     = 4
 	AckBatchInterval  = 250 * time.Millisecond
 	CheckpointChunks  = 16
+
+	// HashWorkers bounds the parallel chunk-verification pool on the receive
+	// side. SHA-256 dominates CPU time on fast links and scales well across
+	// cores, but the pool is deliberately small to keep memory bounded.
+	HashWorkers = 4
+
+	MinSlidingWindowSize = 4
+	MaxSlidingWindowSize = 32
 )
+
+// windowController adapts the number of unacknowledged chunks in flight.
+// It only changes the window after repeated, significant throughput changes
+// and applies a cooldown, so it cannot oscillate on a noisy link.
+type windowController struct {
+	current    int
+	lastSample time.Time
+	lastBytes  int64
+	lastRate   float64
+	upStreak   int
+	downStreak int
+	cooldown   time.Time
+}
+
+func newWindowController(initial int) *windowController {
+	current := initial
+	if current < MinSlidingWindowSize {
+		current = MinSlidingWindowSize
+	}
+	if current > MaxSlidingWindowSize {
+		current = MaxSlidingWindowSize
+	}
+	return &windowController{current: current, lastSample: time.Now()}
+}
+
+func (w *windowController) observe(now time.Time, bytes int64) {
+	const sampleInterval = 2 * time.Second
+	elapsed := now.Sub(w.lastSample)
+	if elapsed < sampleInterval {
+		return
+	}
+	rate := float64(bytes-w.lastBytes) / elapsed.Seconds()
+	if w.lastRate > 0 {
+		switch {
+		case rate > w.lastRate*1.10:
+			w.upStreak++
+			w.downStreak = 0
+		case rate < w.lastRate*0.85:
+			w.downStreak++
+			w.upStreak = 0
+		default:
+			w.upStreak, w.downStreak = 0, 0
+		}
+		if now.After(w.cooldown) {
+			if w.upStreak >= 2 && w.current < MaxSlidingWindowSize {
+				w.current++
+				w.cooldown = now.Add(sampleInterval)
+				w.upStreak = 0
+			} else if w.downStreak >= 2 && w.current > MinSlidingWindowSize {
+				w.current--
+				w.cooldown = now.Add(sampleInterval)
+				w.downStreak = 0
+			}
+		}
+	}
+	w.lastRate = rate
+	w.lastBytes = bytes
+	w.lastSample = now
+}
+
+type verifyJob struct {
+	seq   uint64
+	frame protocol.Frame
+	err   error
+}
+
+type verifyResult struct {
+	seq   uint64
+	frame protocol.Frame
+	cf    ChunkFrame
+	err   error
+	chunk bool
+}
 
 type ProgressUpdate struct {
 	TransferID       string `json:"transfer_id"`
@@ -315,13 +401,14 @@ func (e *Engine) Send(ctx context.Context, sess *security.PeerSession, rec Persi
 		}
 	}
 
-	rawBuf := e.bufPool.Get().([]byte)
-	defer e.bufPool.Put(rawBuf)
-	readSlice := rawBuf[:rec.Manifest.ChunkSize]
+	// Read file bytes directly into the tail of the frame buffer. The chunk
+	// header then occupies the front of the same buffer, avoiding a second
+	// ~chunk-sized copy and a second pooled buffer per transfer.
 	frameBuf := e.bufPool.Get().([]byte)
 	defer e.bufPool.Put(frameBuf)
 
 	var sendErr error
+	wc := newWindowController(SlidingWindowSize)
 fileLoop:
 	for fileIdx, fm := range rec.Manifest.Files {
 		if fm.Size == 0 {
@@ -340,7 +427,7 @@ fileLoop:
 				continue
 			}
 
-			for inFlight >= SlidingWindowSize {
+			for inFlight >= wc.current {
 				if err := drainMessages(true); err != nil {
 					sendErr = err
 					_ = f.Close()
@@ -359,9 +446,9 @@ fileLoop:
 			}
 
 			chunkLen := expectedChunkLen(fm, rec.Manifest.ChunkSize, chunkIdx)
-			buf := readSlice[:chunkLen]
+			buf := frameBuf[protocol.ChunkHeaderSize : protocol.ChunkHeaderSize+chunkLen]
 			offset := int64(chunkIdx) * int64(rec.Manifest.ChunkSize)
-			if _, rErr := io.ReadFull(io.NewSectionReader(f, offset, int64(chunkLen)), buf); rErr != nil {
+			if _, rErr := f.ReadAt(buf, offset); rErr != nil {
 				sendErr = fmt.Errorf("%s: read %s chunk %d: %w", protocol.ErrFileAccess, fm.RelPath, chunkIdx, rErr)
 				_ = f.Close()
 				break fileLoop
@@ -381,6 +468,7 @@ fileLoop:
 			sentBytes += int64(chunkLen)
 
 			now := time.Now()
+			wc.observe(now, sentBytes)
 			if e.callbacks.OnProgress != nil && (lastProgressEmit.IsZero() || now.Sub(lastProgressEmit) >= 100*time.Millisecond) {
 				lastProgressEmit = now
 				rec.BytesTransferred = sentBytes
@@ -544,15 +632,13 @@ func (e *Engine) Receive(
 	for _, fm := range req.Files {
 		filesByID[fm.FileID] = fm
 		bm := NewChunkBitmap(fm.ChunkCount)
-		if ranges, ok := rec.VerifiedRanges[fm.FileID]; ok {
+		if _, saved := rec.SavedFiles[fm.FileID]; saved {
+			bm.MarkAll()
+		} else if ranges, ok := rec.VerifiedRanges[fm.FileID]; ok {
 			// Verify staging file still exists before trusting cached bitmap
 			if tp := rec.TempPaths[fm.FileID]; tp != "" {
 				if _, statErr := os.Stat(tp); statErr == nil {
 					bm.ApplyRanges(ranges)
-				}
-			} else if _, saved := rec.SavedFiles[fm.FileID]; saved {
-				for idx := uint32(0); idx < fm.ChunkCount; idx++ {
-					_ = bm.Mark(idx)
 				}
 			}
 		}
@@ -622,6 +708,14 @@ func (e *Engine) Receive(
 			closeAllTemps()
 			return e.failTransfer(&rec, protocol.ErrFileAccess, fErr.Error())
 		}
+		// Set the final size up front so positional writes do not grow the
+		// file chunk by chunk. Truncate is sparse-safe: already verified
+		// bytes from a resumed transfer are left untouched.
+		if tErr := f.Truncate(fm.Size); tErr != nil {
+			_ = f.Close()
+			closeAllTemps()
+			return e.failTransfer(&rec, protocol.ErrFileAccess, tErr.Error())
+		}
 		openTempFiles[fm.FileID] = f
 	}
 
@@ -638,7 +732,25 @@ func (e *Engine) Receive(
 		return e.failTransfer(&rec, protocol.ErrDeviceUnavailable, err.Error())
 	}
 
+	// Full-file hashes are accumulated from chunks as they arrive, so a normal
+	// in-order transfer does not need to re-read the whole staged file at
+	// finalize time. Resumed or reordered transfers fall back to a full read.
+	type streamingHash struct {
+		hash  hash.Hash
+		next  uint32
+		valid bool
+	}
+	streamHashes := make(map[uint32]*streamingHash, len(req.Files))
+	for _, fm := range req.Files {
+		if fm.Size == 0 || bitmaps[fm.FileID].VerifiedCount() > 0 {
+			continue
+		}
+		streamHashes[fm.FileID] = &streamingHash{hash: sha256.New(), next: 0, valid: true}
+	}
+
 	// Finalize any 0-byte files immediately
+	receivedBytes := alreadyVerifiedBytes
+	dirtyFiles := make(map[uint32]struct{})
 	finalizeBuf := make([]byte, req.ChunkSize)
 	finalizeFile := func(fm protocol.FileMetadata) error {
 		if _, already := rec.SavedFiles[fm.FileID]; already {
@@ -665,9 +777,15 @@ func (e *Engine) Receive(
 				delete(openTempFiles, fm.FileID)
 			}
 			tp := rec.TempPaths[fm.FileID]
-			actualHash, hErr := streamFileSHA256(tp, finalizeBuf)
-			if hErr != nil {
-				return fmt.Errorf("%s: verify %s: %w", protocol.ErrFileAccess, fm.RelPath, hErr)
+			var actualHash string
+			if sh := streamHashes[fm.FileID]; sh != nil && sh.valid {
+				actualHash = hex.EncodeToString(sh.hash.Sum(nil))
+			} else {
+				var hErr error
+				actualHash, hErr = streamFileSHA256(tp, finalizeBuf)
+				if hErr != nil {
+					return fmt.Errorf("%s: verify %s: %w", protocol.ErrFileAccess, fm.RelPath, hErr)
+				}
 			}
 			if actualHash != fm.SHA256 {
 				return fmt.Errorf("%s: full-file hash mismatch for %s", protocol.ErrHashMismatch, fm.RelPath)
@@ -679,6 +797,11 @@ func (e *Engine) Receive(
 			delete(rec.TempPaths, fm.FileID)
 		}
 		rec.SavedFiles[fm.FileID] = destPath
+		delete(rec.VerifiedRanges, fm.FileID)
+		delete(dirtyFiles, fm.FileID)
+		if e.store != nil {
+			_ = e.store.RecordFileSaved(req.TransferID, fm.FileID, destPath, receivedBytes)
+		}
 		_ = protocol.WriteControl(sess.Conn, "FILE_COMPLETE", newMsgID(), protocol.FileCompleteBody{
 			TransferID: req.TransferID,
 			FileID:     fm.FileID,
@@ -704,7 +827,6 @@ func (e *Engine) Receive(
 	pendingAckCount := 0
 	lastAckTime := time.Now()
 	chunksSinceCheckpoint := 0
-	receivedBytes := alreadyVerifiedBytes
 	initialBytes := alreadyVerifiedBytes
 	startTime := time.Now()
 	lastProgressEmit := time.Time{}
@@ -731,14 +853,45 @@ func (e *Engine) Receive(
 		return nil
 	}
 
-	persistCheckpoints := func() {
+	syncCheckpointsToRecord := func() {
 		for fid, bm := range bitmaps {
-			rec.VerifiedRanges[fid] = bm.ToRanges()
+			if _, saved := rec.SavedFiles[fid]; saved {
+				delete(rec.VerifiedRanges, fid)
+				continue
+			}
+			if bm.VerifiedCount() > 0 {
+				rec.VerifiedRanges[fid] = bm.ToRanges()
+			}
 		}
 		rec.BytesTransferred = receivedBytes
+	}
+
+	persistCheckpoints := func() {
+		syncCheckpointsToRecord()
 		if e.store != nil {
 			_ = e.store.Upsert(rec)
 		}
+	}
+
+	flushChunkCheckpoint := func() {
+		if len(dirtyFiles) == 0 {
+			return
+		}
+		if e.store != nil {
+			ranges := make(map[uint32][][2]uint32, len(dirtyFiles))
+			for fid := range dirtyFiles {
+				if _, saved := rec.SavedFiles[fid]; saved {
+					continue
+				}
+				if bm := bitmaps[fid]; bm != nil {
+					r := bm.ToRanges()
+					rec.VerifiedRanges[fid] = r
+					ranges[fid] = r
+				}
+			}
+			_ = e.store.RecordChunksVerified(req.TransferID, ranges, receivedBytes)
+		}
+		clear(dirtyFiles)
 	}
 
 	type frameMsg struct {
@@ -760,43 +913,109 @@ func (e *Engine) Receive(
 		}
 	}()
 
+	// DecodeChunkPayload verifies a SHA-256 per chunk and is the largest CPU
+	// cost on the receive path. Run it on a bounded worker pool while keeping
+	// frame processing strictly in wire order for disk writes and hashing.
+	verifyDone := make(chan struct{})
+	defer close(verifyDone)
+	jobs := make(chan verifyJob, HashWorkers*2)
+	results := make(chan verifyResult, HashWorkers*2)
+	go func() {
+		defer close(jobs)
+		var seq uint64
+		for {
+			select {
+			case fm := <-frameCh:
+				select {
+				case jobs <- verifyJob{seq: seq, frame: fm.frame, err: fm.err}:
+				case <-verifyDone:
+					return
+				}
+				seq++
+			case <-verifyDone:
+				return
+			}
+		}
+	}()
+	for i := 0; i < HashWorkers; i++ {
+		go func() {
+			for job := range jobs {
+				res := verifyResult{seq: job.seq, frame: job.frame, err: job.err}
+				if job.err == nil && job.frame.Type == protocol.FrameChunkData {
+					cf, e := DecodeChunkPayload(job.frame.Payload)
+					res.chunk = true
+					res.cf = cf
+					res.err = e
+				}
+				select {
+				case results <- res:
+				case <-verifyDone:
+					return
+				}
+			}
+		}()
+	}
+	pendingResults := make(map[uint64]verifyResult)
+	var nextSeq uint64
+
 	for !allFilesSaved() {
-		var msg frameMsg
-		select {
-		case act := <-handle.ctrlCh:
-			if act == protocol.ControlCancel {
-				_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlCancel})
-				deleteAllTemps()
-				rec.State = StateCancelled
+		var msg verifyResult
+		if pr, ok := pendingResults[nextSeq]; ok {
+			delete(pendingResults, nextSeq)
+			nextSeq++
+			msg = pr
+		} else {
+			select {
+			case act := <-handle.ctrlCh:
+				if act == protocol.ControlCancel {
+					_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlCancel})
+					deleteAllTemps()
+					rec.State = StateCancelled
+					e.emitState(rec)
+					return nil
+				}
+				_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlPause})
+				closeAllTemps()
+				syncCheckpointsToRecord()
+				rec.State = StatePaused
 				e.emitState(rec)
 				return nil
-			}
-			_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlPause})
-			closeAllTemps()
-			persistCheckpoints()
-			rec.State = StatePaused
-			e.emitState(rec)
-			return nil
-		case <-tctx.Done():
-			cause := context.Cause(tctx)
-			if errors.Is(cause, errCancelledByUser) {
-				_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlCancel})
-				deleteAllTemps()
-				rec.State = StateCancelled
+			case <-tctx.Done():
+				cause := context.Cause(tctx)
+				if errors.Is(cause, errCancelledByUser) {
+					_ = protocol.WriteControl(sess.Conn, "TRANSFER_CONTROL", newMsgID(), protocol.TransferControlBody{TransferID: req.TransferID, Action: protocol.ControlCancel})
+					deleteAllTemps()
+					rec.State = StateCancelled
+					e.emitState(rec)
+					return nil
+				}
+				closeAllTemps()
+				syncCheckpointsToRecord()
+				rec.State = StatePaused
 				e.emitState(rec)
 				return nil
+			case rr := <-results:
+				if rr.seq != nextSeq {
+					pendingResults[rr.seq] = rr
+					continue
+				}
+				nextSeq++
+				msg = rr
 			}
-			closeAllTemps()
-			persistCheckpoints()
-			rec.State = StatePaused
-			e.emitState(rec)
-			return nil
-		case msg = <-frameCh:
 		}
 
 		if msg.err != nil {
+			protocol.ReleaseFramePayload(msg.frame)
+			if msg.chunk {
+				_ = protocol.WriteControl(sess.Conn, "ERROR", newMsgID(), protocol.ErrorBody{
+					Code: protocol.ErrHashMismatch, Message: msg.err.Error(), TransferID: req.TransferID,
+				})
+				closeAllTemps()
+				syncCheckpointsToRecord()
+				return e.failTransfer(&rec, protocol.ErrHashMismatch, msg.err.Error())
+			}
 			closeAllTemps()
-			persistCheckpoints()
+			syncCheckpointsToRecord()
 			rec.State = StatePaused
 			rec.ErrorCode = protocol.ErrDeviceUnavailable
 			rec.ErrorMessage = "Connection interrupted"
@@ -806,25 +1025,30 @@ func (e *Engine) Receive(
 
 		switch msg.frame.Type {
 		case protocol.FrameKeepalive:
+			protocol.ReleaseFramePayload(msg.frame)
 			continue
 		case protocol.FrameControl:
 			var env protocol.Envelope
 			if err := unmarshalJSON(msg.frame.Payload, &env); err != nil {
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
+				syncCheckpointsToRecord()
 				return e.failTransfer(&rec, protocol.ErrMalformedFrame, err.Error())
 			}
 			if env.Type == "TRANSFER_CONTROL" {
 				var ctrl protocol.TransferControlBody
 				_ = unmarshalJSON(env.Body, &ctrl)
 				if ctrl.Action == protocol.ControlCancel {
+					protocol.ReleaseFramePayload(msg.frame)
 					deleteAllTemps()
 					rec.State = StateCancelled
 					e.emitState(rec)
 					return nil
 				}
 				if ctrl.Action == protocol.ControlPause {
+					protocol.ReleaseFramePayload(msg.frame)
 					closeAllTemps()
-					persistCheckpoints()
+					syncCheckpointsToRecord()
 					rec.State = StatePaused
 					e.emitState(rec)
 					return nil
@@ -832,27 +1056,32 @@ func (e *Engine) Receive(
 			} else if env.Type == "ERROR" {
 				var eb protocol.ErrorBody
 				_ = unmarshalJSON(env.Body, &eb)
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
-				persistCheckpoints()
+				syncCheckpointsToRecord()
 				return e.failTransfer(&rec, eb.Code, eb.Message)
 			}
 		case protocol.FrameChunkData:
-			cf, decErr := DecodeChunkPayload(msg.frame.Payload)
+			cf, decErr := msg.cf, msg.err
 			if decErr != nil {
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
 				_ = protocol.WriteControl(sess.Conn, "ERROR", newMsgID(), protocol.ErrorBody{Code: protocol.ErrHashMismatch, Message: decErr.Error(), TransferID: req.TransferID})
 				return e.failTransfer(&rec, protocol.ErrHashMismatch, decErr.Error())
 			}
 			if cf.TransferID != tidUUID {
+				protocol.ReleaseFramePayload(msg.frame)
 				continue
 			}
 			fm, ok := filesByID[cf.FileID]
 			if !ok || cf.ChunkIndex >= fm.ChunkCount {
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
 				return e.failTransfer(&rec, protocol.ErrMalformedFrame, "unknown file_id or chunk_index")
 			}
 			expLen := expectedChunkLen(fm, req.ChunkSize, cf.ChunkIndex)
 			if len(cf.Data) != expLen {
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
 				return e.failTransfer(&rec, protocol.ErrMalformedFrame, "unexpected chunk length")
 			}
@@ -860,15 +1089,29 @@ func (e *Engine) Receive(
 			if !bm.Has(cf.ChunkIndex) {
 				tf := openTempFiles[cf.FileID]
 				if tf == nil {
+					protocol.ReleaseFramePayload(msg.frame)
 					continue
 				}
 				offset := int64(cf.ChunkIndex) * int64(req.ChunkSize)
 				if _, wErr := tf.WriteAt(cf.Data, offset); wErr != nil {
+					protocol.ReleaseFramePayload(msg.frame)
 					closeAllTemps()
 					return e.failTransfer(&rec, protocol.ErrFileAccess, wErr.Error())
 				}
 				_ = bm.Mark(cf.ChunkIndex)
 				receivedBytes += int64(len(cf.Data))
+				dirtyFiles[cf.FileID] = struct{}{}
+			}
+
+			if sh := streamHashes[cf.FileID]; sh != nil && sh.valid {
+				if cf.ChunkIndex == sh.next {
+					_, _ = sh.hash.Write(cf.Data)
+					sh.next++
+				} else {
+					// Reordered, resumed or duplicate chunks cannot be streamed
+					// into the hash in wire order; verify with a full read later.
+					sh.valid = false
+				}
 			}
 
 			pendingAcks[cf.FileID] = appendRange(pendingAcks[cf.FileID], cf.ChunkIndex)
@@ -876,12 +1119,13 @@ func (e *Engine) Receive(
 			chunksSinceCheckpoint++
 
 			if err := flushAcks(bm.Complete()); err != nil {
+				protocol.ReleaseFramePayload(msg.frame)
 				closeAllTemps()
 				persistCheckpoints()
 				return err
 			}
 			if chunksSinceCheckpoint >= CheckpointChunks {
-				persistCheckpoints()
+				flushChunkCheckpoint()
 				chunksSinceCheckpoint = 0
 			}
 
@@ -893,12 +1137,14 @@ func (e *Engine) Receive(
 
 			if bm.Complete() {
 				if fErr := finalizeFile(fm); fErr != nil {
+					protocol.ReleaseFramePayload(msg.frame)
 					closeAllTemps()
+					syncCheckpointsToRecord()
 					_ = protocol.WriteControl(sess.Conn, "ERROR", newMsgID(), protocol.ErrorBody{Code: protocol.ErrHashMismatch, Message: fErr.Error(), TransferID: req.TransferID})
 					return e.failTransfer(&rec, protocol.ErrHashMismatch, fErr.Error())
 				}
-				persistCheckpoints()
 			}
+			protocol.ReleaseFramePayload(msg.frame)
 		}
 	}
 

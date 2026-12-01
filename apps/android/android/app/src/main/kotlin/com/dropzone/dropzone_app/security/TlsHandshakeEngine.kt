@@ -71,9 +71,20 @@ class TlsHandshakeEngine(
     private val replayCache = ReplayCache()
     private val random = SecureRandom()
 
+    /** Match desktop socket tuning: Nagle off, keepalive, larger transfer buffers. */
+    private fun tuneSocket(socket: Socket) {
+        socket.tcpNoDelay = true
+        socket.keepAlive = true
+        socket.receiveBufferSize = 1 shl 20
+        socket.sendBufferSize = 1 shl 20
+    }
+
     fun createServerSocket(port: Int): SSLServerSocket {
         val ctx = createSSLContext(expectedPeerId = null)
-        val server = ctx.serverSocketFactory.createServerSocket(port) as SSLServerSocket
+        val server = ctx.serverSocketFactory.createServerSocket() as SSLServerSocket
+        server.reuseAddress = true
+        server.receiveBufferSize = 1 shl 20
+        server.bind(InetSocketAddress(port))
         server.enabledProtocols = arrayOf("TLSv1.3")
         server.needClientAuth = true
         if (Build.VERSION.SDK_INT >= 29) {
@@ -92,6 +103,7 @@ class TlsHandshakeEngine(
     ): AuthenticatedSession {
         val localInfo = localInfoProvider()
         val raw = Socket()
+        tuneSocket(raw)
         raw.connect(InetSocketAddress(host, port), 3000)
         raw.soTimeout = handshakeTimeoutMs
 
@@ -163,6 +175,7 @@ class TlsHandshakeEngine(
 
     fun acceptResponderSession(ssl: SSLSocket): AuthenticatedSession {
         val localInfo = localInfoProvider()
+        tuneSocket(ssl)
         try {
             ssl.soTimeout = 5000
             ssl.startHandshake()

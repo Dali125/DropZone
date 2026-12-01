@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 )
 
@@ -98,6 +99,23 @@ func WriteFrame(w io.Writer, f Frame) error {
 	return nil
 }
 
+// payloadPool recycles chunk payload buffers on the receive hot path. Small
+// control frames use exact-size allocations instead so a single control frame
+// does not pin a chunk-sized buffer.
+const payloadPoolThreshold = 64 << 10
+
+var payloadPool = sync.Pool{
+	New: func() any { return make([]byte, 0, DefaultChunkSize+ChunkHeaderSize) },
+}
+
+// ReleaseFramePayload returns a frame's payload buffer to the internal pool.
+// The Frame must not be used afterwards.
+func ReleaseFramePayload(f Frame) {
+	if cap(f.Payload) >= payloadPoolThreshold {
+		payloadPool.Put(f.Payload[:0])
+	}
+}
+
 // ReadFrame reads and validates a single DropZone wire frame without unbounded allocation.
 func ReadFrame(r io.Reader) (Frame, error) {
 	var hdr [FrameHeaderSize]byte
@@ -125,9 +143,23 @@ func ReadFrame(r io.Reader) (Frame, error) {
 
 	var payload []byte
 	if length > 0 {
-		payload = make([]byte, length)
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return Frame{}, err
+		if int(length) >= payloadPoolThreshold {
+			buf := payloadPool.Get().([]byte)
+			if cap(buf) < int(length) {
+				buf = make([]byte, length)
+			} else {
+				buf = buf[:length]
+			}
+			if _, err := io.ReadFull(r, buf); err != nil {
+				payloadPool.Put(buf[:0])
+				return Frame{}, err
+			}
+			payload = buf
+		} else {
+			payload = make([]byte, length)
+			if _, err := io.ReadFull(r, payload); err != nil {
+				return Frame{}, err
+			}
 		}
 	}
 	return Frame{

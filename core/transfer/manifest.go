@@ -42,7 +42,7 @@ func BuildManifest(transferID, senderID, recipientID string, inputPaths []string
 		},
 	}
 	localMap := make(map[uint32]string)
-	hashBuf := make([]byte, protocol.DefaultChunkSize)
+	hashBuf := make([]byte, 1<<20)
 	var nextID uint32 = 1
 
 	addFile := func(absPath, relPath string, info fs.FileInfo) error {

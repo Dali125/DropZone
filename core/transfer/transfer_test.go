@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -402,5 +403,202 @@ func TestCorruptChunkRejectedWithoutPublishing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dstDir, "corrupt.bin")); !os.IsNotExist(err) {
 		t.Fatal("corrupted file must never appear in destination")
+	}
+}
+
+func TestCrashRecoverySkipsEveryPublishedFileWithoutAutoRename(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	stateDir := t.TempDir()
+	crashDir := t.TempDir()
+
+	const totalFiles = 8 // < 16 so coalescing at 16 would have lost all published files
+	var paths []string
+	for i := 0; i < totalFiles; i++ {
+		p := filepath.Join(srcDir, fmt.Sprintf("file-%02d.bin", i))
+		data := bytes.Repeat([]byte{byte(i + 1), 0xAB, 0xCD, 0xEF}, 16*1024) // 64 KiB
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+
+	idA, idB, sessA1, sessB1 := newPairedSessions(t)
+	tid := "019376a0-8f12-7000-8000-000000000055"
+	manifest, localMap, err := BuildManifest(tid, idA.DeviceID, idB.DeviceID, paths, protocol.MinChunkSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	storePath := filepath.Join(stateDir, "recv.json")
+	recvStore1, err := LoadStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvEng1 := NewEngine(idB.DeviceID, recvStore1, Callbacks{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	recvErrCh := make(chan error, 1)
+	go func() {
+		env, err := protocol.ReadControl(sessB1.Conn)
+		if err != nil {
+			recvErrCh <- err
+			return
+		}
+		var req protocol.TransferRequestBody
+		_ = unmarshalJSON(env.Body, &req)
+		recvErrCh <- recvEng1.Receive(ctx, sessB1, req, dstDir, func(context.Context, protocol.TransferRequestBody, *security.PeerSession) (ApprovalDecision, error) {
+			return ApprovalDecision{Accepted: true}, nil
+		})
+	}()
+
+	// Drive sender manually so we can snapshot the receiver's disk state at the
+	// exact instant 5 FILE_COMPLETE messages arrive (simulating SIGKILL mid-transfer).
+	if err := protocol.WriteControl(sessA1.Conn, "TRANSFER_REQUEST", "m1", manifest); err != nil {
+		t.Fatal(err)
+	}
+	respEnv, err := protocol.ReadControl(sessA1.Conn)
+	if err != nil || respEnv.Type != "TRANSFER_RESPONSE" {
+		t.Fatalf("expected TRANSFER_RESPONSE, got %v (%v)", respEnv.Type, err)
+	}
+
+	tid16, _ := UUIDTo16(tid)
+	fileCompleteCount := 0
+	doneCh := make(chan error, 1)
+	go func() {
+		for {
+			env, rErr := protocol.ReadControl(sessA1.Conn)
+			if rErr != nil {
+				doneCh <- rErr
+				return
+			}
+			if env.Type == "FILE_COMPLETE" {
+				fileCompleteCount++
+				if fileCompleteCount == 5 {
+					doneCh <- nil
+					return
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < 5; i++ {
+		fm := manifest.Files[i]
+		raw, rErr := os.ReadFile(localMap[fm.FileID])
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		payload, _ := EncodeChunkPayload(nil, tid16, fm.FileID, 0, raw)
+		if wErr := protocol.WriteFrame(sessA1.Conn, protocol.Frame{
+			Type:     protocol.FrameChunkData,
+			StreamID: 1,
+			Payload:  payload,
+		}); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+
+	if err := <-doneCh; err != nil {
+		t.Fatalf("waiting for 5 FILE_COMPLETEs: %v", err)
+	}
+
+	// Snapshot transfers.json + transfers.json.wal BEFORE closing the connection
+	// (closing the connection would let Receive() run its graceful pause Upsert).
+	for _, suffix := range []string{"recv.json", "recv.json.wal"} {
+		srcFile := filepath.Join(stateDir, suffix)
+		if b, rErr := os.ReadFile(srcFile); rErr == nil {
+			if wErr := os.WriteFile(filepath.Join(crashDir, suffix), b, 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+	}
+	_ = sessA1.Conn.Close()
+	_ = sessB1.Conn.Close()
+	<-recvErrCh
+	_ = recvStore1.Close()
+
+	// Reopen store from the crashed snapshot and verify all 5 published files survived in WAL.
+	crashStorePath := filepath.Join(crashDir, "recv.json")
+	recvStore2, err := LoadStore(crashStorePath)
+	if err != nil {
+		t.Fatalf("LoadStore after crash: %v", err)
+	}
+	defer func() { _ = recvStore2.Close() }()
+
+	recAfterCrash, ok := recvStore2.Get(tid)
+	if !ok {
+		t.Fatal("missing transfer record after crash")
+	}
+	if recAfterCrash.State != StatePaused {
+		t.Fatalf("expected StatePaused after crash, got %s", recAfterCrash.State)
+	}
+	if len(recAfterCrash.SavedFiles) != 5 {
+		t.Fatalf("expected 5 SavedFiles recovered from WAL, got %d", len(recAfterCrash.SavedFiles))
+	}
+
+	// Resume over a fresh session and confirm remaining 3 files transfer with ZERO auto-renaming.
+	c3, c4 := net.Pipe()
+	defer func() { _ = c3.Close(); _ = c4.Close() }()
+	infoA := security.LocalDeviceInfo{DeviceName: "SenderPC", DeviceType: "desktop", OS: "windows", Capabilities: []string{"tcp_v1", "tls_exporter_v1"}}
+	infoB := security.LocalDeviceInfo{DeviceName: "ReceiverPhone", DeviceType: "phone", OS: "android", Capabilities: []string{"tcp_v1", "tls_exporter_v1"}}
+	var sessB2 *security.PeerSession
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sessB2, _ = security.HandshakeResponder(c4, idB, infoB, security.NewReplayCache(), 5*time.Second)
+	}()
+	sessA2, err := security.HandshakeInitiator(c3, idA, infoA, idB.DeviceID, []string{"tls_exporter_v1"}, 5*time.Second)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendStore2, _ := LoadStore(filepath.Join(crashDir, "send.json"))
+	sendEng2 := NewEngine(idA.DeviceID, sendStore2, Callbacks{})
+	recvEng2 := NewEngine(idB.DeviceID, recvStore2, Callbacks{})
+
+	recvErr2 := make(chan error, 1)
+	go func() {
+		env, err := protocol.ReadControl(sessB2.Conn)
+		if err != nil {
+			recvErr2 <- err
+			return
+		}
+		var req protocol.TransferRequestBody
+		_ = unmarshalJSON(env.Body, &req)
+		recvErr2 <- recvEng2.Receive(ctx, sessB2, req, dstDir, func(context.Context, protocol.TransferRequestBody, *security.PeerSession) (ApprovalDecision, error) {
+			return ApprovalDecision{Accepted: true}, nil
+		})
+	}()
+
+	if err := sendEng2.Send(ctx, sessA2, PersistedTransfer{
+		TransferID:     tid,
+		PeerDeviceID:   idB.DeviceID,
+		Manifest:       manifest,
+		LocalFilePaths: localMap,
+	}); err != nil {
+		t.Fatalf("resumed Send: %v", err)
+	}
+	if rErr := <-recvErr2; rErr != nil {
+		t.Fatalf("resumed Receive: %v", rErr)
+	}
+
+	for i := 0; i < totalFiles; i++ {
+		name := fmt.Sprintf("file-%02d.bin", i)
+		dupName := fmt.Sprintf("file-%02d (1).bin", i)
+		if _, err := os.Stat(filepath.Join(dstDir, dupName)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected auto-renamed duplicate %s after crash recovery", dupName)
+		}
+		got, err := os.ReadFile(filepath.Join(dstDir, name))
+		if err != nil {
+			t.Fatalf("missing %s after resume: %v", name, err)
+		}
+		sum := sha256.Sum256(got)
+		if hex.EncodeToString(sum[:]) != manifest.Files[i].SHA256 {
+			t.Fatalf("sha256 mismatch for %s", name)
+		}
 	}
 }

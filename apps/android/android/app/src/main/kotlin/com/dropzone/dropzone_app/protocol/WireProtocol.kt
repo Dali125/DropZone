@@ -9,7 +9,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicLong
 
 object WireConstants {
     const val MAGIC: Short = 0x445A
@@ -31,6 +34,7 @@ object WireConstants {
     const val MIN_CHUNK_SIZE = 64 * 1024
     const val MAX_CHUNK_SIZE = 1024 * 1024
     const val MAX_MANIFEST_FILES = 10_000
+    const val FRAME_HEADER_SIZE = 16
     const val CHUNK_HEADER_SIZE = 60
 
     const val MAX_CONTROL_PAYLOAD = 1 * 1024 * 1024
@@ -42,7 +46,35 @@ data class WireFrame(
     val type: Byte,
     val flags: Int = 0,
     val streamId: Int = 0,
-    val payload: ByteArray
+    val payload: ByteArray,
+    val payloadLength: Int = payload.size
+)
+
+class ByteArrayPool(maxBuffers: Int = 24) {
+    private val pool = ArrayBlockingQueue<ByteArray>(maxBuffers)
+
+    fun borrow(minSize: Int): ByteArray {
+        val pooled = pool.poll()
+        return if (pooled != null && pooled.size >= minSize) pooled else ByteArray(minSize)
+    }
+
+    fun release(buf: ByteArray) {
+        if (buf.size >= PAYLOAD_POOL_THRESHOLD) {
+            pool.offer(buf)
+        }
+    }
+
+    companion object {
+        const val PAYLOAD_POOL_THRESHOLD = 64 * 1024
+    }
+}
+
+data class ChunkSlice(
+    val fileId: Int,
+    val chunkIndex: Int,
+    val dataOffset: Int,
+    val dataLen: Int,
+    val transferIdMatches: Boolean
 )
 
 data class ControlEnvelope(
@@ -199,15 +231,70 @@ data class ChunkPacket(
 )
 
 object WireCodec {
+    private val sha256Local = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    private val msgIdPrefix: String = ByteArray(8).also { SecureRandom().nextBytes(it) }
+        .joinToString("") { "%02x".format(it) }
+    private val msgIdCounter = AtomicLong(0L)
+
+    fun sha256ThreadLocal(): MessageDigest = sha256Local.get()!!.apply { reset() }
+
+    fun newMsgId(): String = "$msgIdPrefix-${java.lang.Long.toHexString(msgIdCounter.incrementAndGet())}"
+
     fun writeControl(out: OutputStream, type: String, body: JSONObject) {
         val env = JSONObject().apply {
             put("type", type)
-            put("msg_id", UUID.randomUUID().toString())
+            put("msg_id", newMsgId())
             put("timestamp_ms", System.currentTimeMillis())
             put("body", body)
         }
         val payload = env.toString().toByteArray(StandardCharsets.UTF_8)
         writeFrame(out, WireFrame(type = WireConstants.FRAME_CONTROL, payload = payload))
+    }
+
+    /**
+     * Writes a CHUNK_DATA frame using a caller-owned frameBuf where raw chunk bytes
+     * already sit at offset [WireConstants.FRAME_HEADER_SIZE + WireConstants.CHUNK_HEADER_SIZE].
+     */
+    fun writeChunkFrameInto(
+        out: OutputStream,
+        frameBuf: ByteArray,
+        transferUuidBytes: ByteArray,
+        fileId: Int,
+        chunkIndex: Int,
+        dataLen: Int
+    ) {
+        val hdrSize = WireConstants.FRAME_HEADER_SIZE
+        val dataOff = hdrSize + WireConstants.CHUNK_HEADER_SIZE
+        val payloadLen = WireConstants.CHUNK_HEADER_SIZE + dataLen
+        require(payloadLen <= WireConstants.MAX_CHUNK_PAYLOAD) { "Payload exceeds limit: $payloadLen" }
+        require(frameBuf.size >= dataOff + dataLen) { "frameBuf too small" }
+
+        val digest = sha256ThreadLocal().apply {
+            update(frameBuf, dataOff, dataLen)
+        }.digest()
+
+        // 16-byte frame header at [0..15]
+        putShortBE(frameBuf, 0, WireConstants.MAGIC.toInt())
+        frameBuf[2] = WireConstants.WIRE_VERSION
+        frameBuf[3] = WireConstants.FRAME_CHUNK_DATA
+        frameBuf[4] = 0
+        frameBuf[5] = 0
+        putIntBE(frameBuf, 6, 1) // streamId = 1
+        putIntBE(frameBuf, 10, payloadLen)
+        frameBuf[14] = 0
+        frameBuf[15] = 0
+
+        // 60-byte chunk header at [16..75]
+        System.arraycopy(transferUuidBytes, 0, frameBuf, hdrSize, 16)
+        putIntBE(frameBuf, hdrSize + 16, fileId)
+        putIntBE(frameBuf, hdrSize + 20, chunkIndex)
+        putIntBE(frameBuf, hdrSize + 24, dataLen)
+        System.arraycopy(digest, 0, frameBuf, hdrSize + 28, 32)
+
+        synchronized(out) {
+            out.write(frameBuf, 0, dataOff + dataLen)
+            out.flush()
+        }
     }
 
     fun writeChunkFrame(
@@ -218,33 +305,74 @@ object WireCodec {
         data: ByteArray,
         dataLen: Int
     ) {
-        val digest = MessageDigest.getInstance("SHA-256").apply {
+        val digest = sha256ThreadLocal().apply {
             update(data, 0, dataLen)
         }.digest()
         val payload = ByteArray(WireConstants.CHUNK_HEADER_SIZE + dataLen)
         System.arraycopy(transferUuidBytes, 0, payload, 0, 16)
-        ByteBuffer.wrap(payload, 16, 12).order(ByteOrder.BIG_ENDIAN).apply {
-            putInt(fileId)
-            putInt(chunkIndex)
-            putInt(dataLen)
-        }
+        putIntBE(payload, 16, fileId)
+        putIntBE(payload, 20, chunkIndex)
+        putIntBE(payload, 24, dataLen)
         System.arraycopy(digest, 0, payload, 28, 32)
         System.arraycopy(data, 0, payload, 60, dataLen)
         writeFrame(out, WireFrame(type = WireConstants.FRAME_CHUNK_DATA, streamId = 1, payload = payload))
     }
 
+    /**
+     * Parses and SHA-256 verifies a CHUNK_DATA payload in-place without copying chunk bytes.
+     */
+    fun decodeChunkInPlace(
+        payload: ByteArray,
+        payloadLength: Int,
+        expectedTransferIdBytes: ByteArray
+    ): ChunkSlice {
+        require(payloadLength >= WireConstants.CHUNK_HEADER_SIZE) { "ERR_MALFORMED_FRAME: chunk too short" }
+        var tidMatch = expectedTransferIdBytes.size == 16
+        if (tidMatch) {
+            for (i in 0 until 16) {
+                if (payload[i] != expectedTransferIdBytes[i]) {
+                    tidMatch = false
+                    break
+                }
+            }
+        }
+        val fileId = getIntBE(payload, 16)
+        val chunkIndex = getIntBE(payload, 20)
+        val dataLen = getIntBE(payload, 24)
+        require(dataLen >= 0 && dataLen == payloadLength - WireConstants.CHUNK_HEADER_SIZE) {
+            "ERR_MALFORMED_FRAME: chunk data_len mismatch"
+        }
+        val actualHash = sha256ThreadLocal().apply {
+            update(payload, WireConstants.CHUNK_HEADER_SIZE, dataLen)
+        }.digest()
+        var hashMatch = true
+        for (i in 0 until 32) {
+            if (payload[28 + i] != actualHash[i]) {
+                hashMatch = false
+                break
+            }
+        }
+        require(hashMatch) { "ERR_HASH_MISMATCH: chunk $chunkIndex sha256 mismatch" }
+        return ChunkSlice(
+            fileId = fileId,
+            chunkIndex = chunkIndex,
+            dataOffset = WireConstants.CHUNK_HEADER_SIZE,
+            dataLen = dataLen,
+            transferIdMatches = tidMatch
+        )
+    }
+
     fun decodeChunkPayload(payload: ByteArray): ChunkPacket {
         require(payload.size >= WireConstants.CHUNK_HEADER_SIZE) { "ERR_MALFORMED_FRAME: chunk too short" }
         val tid = payload.copyOfRange(0, 16)
-        val bb = ByteBuffer.wrap(payload, 16, 12).order(ByteOrder.BIG_ENDIAN)
-        val fileId = bb.getInt()
-        val chunkIndex = bb.getInt()
-        val dataLen = bb.getInt()
+        val fileId = getIntBE(payload, 16)
+        val chunkIndex = getIntBE(payload, 20)
+        val dataLen = getIntBE(payload, 24)
         require(dataLen >= 0 && dataLen == payload.size - WireConstants.CHUNK_HEADER_SIZE) {
             "ERR_MALFORMED_FRAME: chunk data_len mismatch"
         }
         val expectedHash = payload.copyOfRange(28, 60)
-        val actualHash = MessageDigest.getInstance("SHA-256").apply {
+        val actualHash = sha256ThreadLocal().apply {
             update(payload, 60, dataLen)
         }.digest()
         require(expectedHash.contentEquals(actualHash)) { "ERR_HASH_MISMATCH: chunk $chunkIndex sha256 mismatch" }
@@ -252,24 +380,24 @@ object WireCodec {
         return ChunkPacket(tid, fileId, chunkIndex, data)
     }
 
-    @Synchronized
     fun writeFrame(out: OutputStream, frame: WireFrame) {
         val maxLen = maxPayload(frame.type)
-        require(frame.payload.size <= maxLen) { "Payload exceeds limit: ${frame.payload.size}" }
-        val hdr = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
-            putShort(WireConstants.MAGIC)
-            put(WireConstants.WIRE_VERSION)
-            put(frame.type)
-            putShort((frame.flags and 0xFFFF).toShort())
-            putInt(frame.streamId)
-            putInt(frame.payload.size)
-            putShort(0)
-        }.array()
-        out.write(hdr)
-        if (frame.payload.isNotEmpty()) {
-            out.write(frame.payload)
+        val len = frame.payloadLength
+        require(len <= maxLen) { "Payload exceeds limit: $len" }
+        val hdr = ByteArray(16)
+        putShortBE(hdr, 0, WireConstants.MAGIC.toInt())
+        hdr[2] = WireConstants.WIRE_VERSION
+        hdr[3] = frame.type
+        putShortBE(hdr, 4, frame.flags and 0xFFFF)
+        putIntBE(hdr, 6, frame.streamId)
+        putIntBE(hdr, 10, len)
+        synchronized(out) {
+            out.write(hdr)
+            if (len > 0) {
+                out.write(frame.payload, 0, len)
+            }
+            out.flush()
         }
-        out.flush()
     }
 
     fun readControl(input: InputStream): ControlEnvelope {
@@ -280,12 +408,12 @@ object WireCodec {
             if (frame.type != WireConstants.FRAME_CONTROL) {
                 throw IllegalStateException("Expected CONTROL frame, got ${frame.type}")
             }
-            return parseEnvelope(frame.payload)
+            return parseEnvelope(frame.payload, frame.payloadLength)
         }
     }
 
-    fun parseEnvelope(payload: ByteArray): ControlEnvelope {
-        val json = JSONObject(String(payload, StandardCharsets.UTF_8))
+    fun parseEnvelope(payload: ByteArray, length: Int = payload.size): ControlEnvelope {
+        val json = JSONObject(String(payload, 0, length, StandardCharsets.UTF_8))
         return ControlEnvelope(
             type = json.getString("type"),
             msgId = json.optString("msg_id", ""),
@@ -294,7 +422,9 @@ object WireCodec {
         )
     }
 
-    fun readFrame(dis: DataInputStream): WireFrame {
+    fun readFrame(dis: DataInputStream): WireFrame = readFramePooled(dis, null)
+
+    fun readFramePooled(dis: DataInputStream, pool: ByteArrayPool?): WireFrame {
         val hdrBytes = ByteArray(16)
         dis.readFully(hdrBytes)
         val bb = ByteBuffer.wrap(hdrBytes).order(ByteOrder.BIG_ENDIAN)
@@ -314,12 +444,40 @@ object WireCodec {
         if (length < 0 || length > maxLen) {
             throw IllegalStateException("ERR_MALFORMED_FRAME: invalid length $length")
         }
-        val payload = ByteArray(length)
-        if (length > 0) {
-            dis.readFully(payload)
+        val payload = if (length > 0 && pool != null && length >= ByteArrayPool.PAYLOAD_POOL_THRESHOLD) {
+            val buf = pool.borrow(length)
+            try {
+                dis.readFully(buf, 0, length)
+            } catch (t: Throwable) {
+                pool.release(buf)
+                throw t
+            }
+            buf
+        } else {
+            ByteArray(length).also {
+                if (length > 0) dis.readFully(it)
+            }
         }
-        return WireFrame(type = type, flags = flags, streamId = streamId, payload = payload)
+        return WireFrame(type = type, flags = flags, streamId = streamId, payload = payload, payloadLength = length)
     }
+
+    private fun putShortBE(buf: ByteArray, off: Int, value: Int) {
+        buf[off] = ((value ushr 8) and 0xFF).toByte()
+        buf[off + 1] = (value and 0xFF).toByte()
+    }
+
+    private fun putIntBE(buf: ByteArray, off: Int, value: Int) {
+        buf[off] = ((value ushr 24) and 0xFF).toByte()
+        buf[off + 1] = ((value ushr 16) and 0xFF).toByte()
+        buf[off + 2] = ((value ushr 8) and 0xFF).toByte()
+        buf[off + 3] = (value and 0xFF).toByte()
+    }
+
+    private fun getIntBE(buf: ByteArray, off: Int): Int =
+        ((buf[off].toInt() and 0xFF) shl 24) or
+            ((buf[off + 1].toInt() and 0xFF) shl 16) or
+            ((buf[off + 2].toInt() and 0xFF) shl 8) or
+            (buf[off + 3].toInt() and 0xFF)
 
     fun uuidToBytes(uuidStr: String): ByteArray {
         val u = UUID.fromString(uuidStr)

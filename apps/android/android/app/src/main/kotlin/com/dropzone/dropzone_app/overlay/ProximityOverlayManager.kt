@@ -316,7 +316,7 @@ class ProximityOverlayManager(private val context: Context) {
         val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val proximityLabel = if (rssi >= -50) "VERY CLOSE" else "NEARBY"
+        val proximityLabel = if (rssi >= -38) "TOUCHING" else "CLOSE"
         val eyebrow = TextView(context).apply {
             text = "NAMEDROP • $proximityLabel"
             setTextColor(Color.parseColor("#38BDF8"))

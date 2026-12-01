@@ -204,13 +204,17 @@ func (d *Daemon) Wait() {
 
 func (d *Daemon) Shutdown() {
 	d.stopDiscovery()
-	d.rootCancel()
+	// Close listeners before cancelling the root context: main() returns as soon
+	// as rootCtx is done, so cleanup must already be finished at that point.
+	// Otherwise the process can exit while the Unix socket is still on disk,
+	// leaving a stale socket that prevents the next UI from spawning a daemon.
 	if d.tcpLn != nil {
 		_ = d.tcpLn.Close()
 	}
 	if d.ipcSrv != nil {
 		_ = d.ipcSrv.Close()
 	}
+	d.rootCancel()
 }
 
 func (d *Daemon) localInfo() security.LocalDeviceInfo {
@@ -330,6 +334,7 @@ func (d *Daemon) acceptLoop() {
 			_ = conn.Close()
 			continue
 		}
+		transport.TuneTCPConn(conn)
 		go func(c net.Conn, rel func()) {
 			defer rel()
 			defer func() { _ = c.Close() }()

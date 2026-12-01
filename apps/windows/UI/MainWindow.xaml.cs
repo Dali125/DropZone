@@ -3,6 +3,7 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using System.Diagnostics;
 using System.Text.Json;
@@ -28,6 +29,8 @@ public sealed partial class MainWindow : Window
     private bool _loadingSettings;
     private bool _explicitQuit;
     private bool _approvalDialogOpen;
+    private bool _isFullscreen;
+    private AppWindow? _appWindow;
     private readonly Queue<IncomingTransferDto> _approvalQueue = new();
 
     public MainWindow()
@@ -39,6 +42,7 @@ public sealed partial class MainWindow : Window
         var hwnd = WindowNative.GetWindowHandle(this);
         var winId = Win32Interop.GetWindowIdFromWindow(hwnd);
         var appWin = AppWindow.GetFromWindowId(winId);
+        _appWindow = appWin;
         appWin.Resize(new global::Windows.Graphics.SizeInt32(1020, 700));
         appWin.Closing += (_, args) =>
         {
@@ -63,10 +67,6 @@ public sealed partial class MainWindow : Window
         RadarView.FilesDroppedOnDevice += (dev, paths) => _ = SendExplicitPathsAsync(dev, paths);
 
         _ipc.NotificationReceived += OnIpcNotification;
-        _ipc.Disconnected += () => DispatcherQueue.TryEnqueue(() =>
-        {
-            DaemonStatusText.Text = "Daemon disconnected";
-        });
 
         _ = InitializeAsync();
     }
@@ -94,7 +94,6 @@ public sealed partial class MainWindow : Window
         var fw = await _ipc.CallAsync<FirewallStatusDto>("firewall.status");
 
         TitleIdentityText.Text = $"• {_settings.DeviceName} • Safety ID {_daemonStatus.Fingerprint}";
-        DaemonStatusText.Text = $"Port {_daemonStatus.ListenPort} • {(_daemonStatus.DiscoveryActive ? "Discoverable" : "Paused")}";
         RadarView.SetScanning(_daemonStatus.DiscoveryActive);
         SettingsFingerprintText.Text = $"Safety Fingerprint: {_daemonStatus.Fingerprint}";
 
@@ -732,6 +731,44 @@ public sealed partial class MainWindow : Window
         PageHistory.Visibility = tag == "history" ? Visibility.Visible : Visibility.Collapsed;
         PageTrusted.Visibility = tag == "trusted" ? Visibility.Visible : Visibility.Collapsed;
         PageSettings.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void FullscreenButton_Click(object sender, RoutedEventArgs e) => ToggleFullscreen();
+
+    private void FullscreenAccelerator_Invoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        ToggleFullscreen();
+    }
+
+    private void ToggleFullscreen()
+    {
+        var appWin = _appWindow ??= AppWindow.GetFromWindowId(
+            Win32Interop.GetWindowIdFromWindow(WindowNative.GetWindowHandle(this)));
+
+        try
+        {
+            if (_isFullscreen)
+            {
+                appWin.SetPresenter(AppWindowPresenterKind.Overlapped);
+                ExtendsContentIntoTitleBar = true;
+                SetTitleBar(AppTitleBar);
+                _isFullscreen = false;
+                FullscreenIcon.Glyph = "\uE740";
+                ToolTipService.SetToolTip(FullscreenButton, "Toggle fullscreen (F11)");
+            }
+            else
+            {
+                appWin.SetPresenter(AppWindowPresenterKind.FullScreen);
+                _isFullscreen = true;
+                FullscreenIcon.Glyph = "\uE741";
+                ToolTipService.SetToolTip(FullscreenButton, "Exit fullscreen (F11)");
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Could not switch fullscreen mode: {ex.Message}", InfoBarSeverity.Warning);
+        }
     }
 
     private void QuitService_Click(object sender, RoutedEventArgs e) => _ = QuitEverythingAsync();

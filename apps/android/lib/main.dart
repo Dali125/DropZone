@@ -953,7 +953,7 @@ class _DropZoneHomeState extends State<DropZoneHome>
                                 {'outside_overlay': true},
                               ) ??
                               false;
-                          if (!ok && mounted) {
+                          if (!ok && context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
                                 behavior: SnackBarBehavior.floating,
@@ -1165,7 +1165,7 @@ class NameDropWaveOverlay extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'NAMEDROP • ${(int.tryParse(rssi) ?? -55) >= -50 ? 'VERY CLOSE' : 'NEARBY'}',
+                                  'NAMEDROP • ${(int.tryParse(rssi) ?? -38) >= -38 ? 'TOUCHING' : 'CLOSE'}',
                                   style: TextStyle(
                                     color: theme.primary,
                                     fontWeight: FontWeight.w700,
